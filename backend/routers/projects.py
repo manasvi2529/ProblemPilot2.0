@@ -11,7 +11,7 @@ from sqlalchemy.orm import selectinload
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel, Field
 
-from backend.database import get_db
+from backend.database import get_db, safe_db_str
 from backend.routers.auth import get_user_from_token
 from backend.models.user import User
 from backend.models.project import Project, ProjectFile
@@ -177,13 +177,14 @@ async def create_project(
 
     import uuid
     project_id = str(uuid.uuid4())
+    safe_name = safe_db_str(project_name, 255)
     project = Project(
         id=project_id,
         owner_id=user.id,
-        name=project_name,
-        description=body.description or "",
+        name=safe_name,
+        description=safe_db_str(body.description),
         problem_id=problem_id,
-        github_repo_name=body.repository_name or "",
+        github_repo_name=safe_db_str(body.repository_name, 200),
         tech_stack=body.tech_stack or {},
         blueprint=body.blueprint or None,
         status="planning",
@@ -194,14 +195,14 @@ async def create_project(
     wf = WorkflowState(
         entity_type="project", entity_id=project_id,
         owner_id=user.id, state="planning", current_step="opportunity_selected",
-        operating_mode=user.operating_mode,
+        operating_mode=safe_db_str(user.operating_mode, 20, default="hybrid"),
         step_data={"stage": "opportunity", "stages_completed": ["opportunity"]},
     )
     db.add(wf)
 
     log = AuditLog(
         user_id=user.id, action="create_project", category="project",
-        description=f"Project created: {project_name}", details={"project_id": project.id},
+        description=safe_db_str(f"Project created: {safe_name}"), details={"project_id": project.id},
     )
     db.add(log)
 
@@ -577,7 +578,8 @@ async def download_project_zip(
 
     from backend.services.workspace_builder import WorkspaceBuilder
     workspace_dir = WorkspaceBuilder.get_workspace_dir(project.id, project.name)
-    if not workspace_dir.exists():
+    await WorkspaceBuilder.hydrate_workspace_from_db(db, project.id, workspace_dir)
+    if not workspace_dir.exists() or not any(p.is_file() for p in workspace_dir.rglob("*")):
         raise HTTPException(status_code=404, detail="Project workspace has not been generated yet")
 
     zip_buffer = io.BytesIO()
@@ -658,17 +660,30 @@ async def delete_project(
     except Exception as e:
         logger.warning(f"Could not delete workspace directory for {project_id}: {e}")
 
-    # Remove any related approvals to prevent foreign key errors
-    from backend.models.approval import Approval
-    from sqlalchemy import delete
+    # Remove related child records before deleting the project to satisfy PostgreSQL FK constraints
+    from backend.models.approval import Approval, WorkflowState
+    from backend.models.benchmark import BenchmarkRun
+    from backend.models.deployment import Deployment
+    from backend.models.project import EditorPlan
+    from sqlalchemy import delete, update
+
     await db.execute(delete(Approval).where(Approval.project_id == project_id))
+    await db.execute(delete(EditorPlan).where(EditorPlan.project_id == project_id))
+    await db.execute(delete(Deployment).where(Deployment.project_id == project_id))
+    await db.execute(update(BenchmarkRun).where(BenchmarkRun.project_id == project_id).values(project_id=None))
+    await db.execute(
+        delete(WorkflowState).where(
+            WorkflowState.entity_type == "project",
+            WorkflowState.entity_id == project_id,
+        )
+    )
 
     # Log deletion in audit table
     log = AuditLog(
         user_id=user.id,
         action="delete_project",
         category="project",
-        description=f"Project deleted: {project.name} ({project_id})",
+        description=safe_db_str(f"Project deleted: {project.name} ({project_id})"),
     )
     db.add(log)
     await db.delete(project)

@@ -1,8 +1,13 @@
 """
-Problem2Project AI — Database Setup (Async SQLAlchemy + SQLite)
+Problem2Project AI — Database Setup (Async SQLAlchemy: PostgreSQL + SQLite)
 """
+import json
 import logging
+import math
+import os
+from typing import Any, Optional
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy.orm import DeclarativeBase
 from backend.config import settings
@@ -10,10 +15,65 @@ from backend.config import settings
 logger = logging.getLogger(__name__)
 
 
+def _sanitize_json_value(obj: Any) -> Any:
+    """Recursively sanitize values so PostgreSQL JSON accepts them without NaN/Infinity/NUL errors."""
+    if isinstance(obj, float):
+        return None if (math.isnan(obj) or math.isinf(obj)) else obj
+    if isinstance(obj, str):
+        return obj.replace("\x00", "")
+    if isinstance(obj, dict):
+        return {
+            (k.replace("\x00", "") if isinstance(k, str) else k): _sanitize_json_value(v)
+            for k, v in obj.items()
+        }
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_value(v) for v in obj]
+    return obj
+
+
+def _pg_json_serializer(obj: Any) -> str:
+    """JSON serializer for PostgreSQL JSON columns rejecting NaN/Infinity and coercing datetimes/UUIDs."""
+    return json.dumps(_sanitize_json_value(obj), allow_nan=False, default=str)
+
+
+def safe_db_str(value: Any, max_len: Optional[int] = None, default: Optional[str] = "") -> Optional[str]:
+    """Coerce value to a PostgreSQL-safe string (handles None, strips NUL bytes, truncates to VARCHAR limit)."""
+    if value is None:
+        if default is None:
+            return None
+        text = default
+    elif isinstance(value, str):
+        text = value
+    else:
+        text = str(value)
+    text = text.replace("\x00", "")
+    if max_len is not None and max_len >= 0:
+        text = text[:max_len]
+    return text
+
+
+def get_migration_database_url(raw_url: str, *, allow_env_override: bool = True) -> str:
+    """Return direct (non-pooler) URL for Alembic DDL migrations on Neon when available."""
+    if allow_env_override:
+        direct_url = os.environ.get("DIRECT_DATABASE_URL", "").strip()
+        if direct_url:
+            return direct_url
+    url = (raw_url or "").strip()
+    if not url or url.startswith("sqlite"):
+        return url
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if "-pooler." in host and host.lower().endswith(".neon.tech"):
+        new_netloc = parsed.netloc.replace("-pooler.", ".", 1)
+        return urlunparse(parsed._replace(netloc=new_netloc))
+    return url
+
+
 def normalize_database_url(raw_url: str) -> tuple[str, dict]:
     """
     Normalize DATABASE_URL for async SQLAlchemy drivers (aiosqlite / asyncpg).
-    Handles postgres://, postgresql://, and sslmode query args safely for asyncpg.
+    Handles postgres://, postgresql://, postgresql+psycopg2://, sqlite:///,
+    Neon/PgBouncer pooler settings, and sslmode/channel_binding query args.
     Returns (normalized_url, extra_connect_args).
     """
     url = (raw_url or "").strip()
@@ -21,19 +81,38 @@ def normalize_database_url(raw_url: str) -> tuple[str, dict]:
         url = "postgresql+asyncpg://" + url[len("postgres://"):]
     elif url.startswith("postgresql://"):
         url = "postgresql+asyncpg://" + url[len("postgresql://"):]
+    elif url.startswith("postgresql+psycopg2://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql+psycopg2://"):]
+    elif url.startswith("sqlite:///") and not url.startswith("sqlite+aiosqlite:///"):
+        url = "sqlite+aiosqlite:///" + url[len("sqlite:///"):]
 
     extra_connect_args: dict = {}
-    if url.startswith("postgresql+asyncpg://") and "?" in url:
+    if url.startswith("postgresql+asyncpg://"):
         parsed = urlparse(url)
-        qs = parse_qs(parsed.query, keep_blank_values=True)
-        sslmode_vals = qs.pop("sslmode", None)
-        qs.pop("channel_binding", None)  # asyncpg does not accept libpq's channel_binding kwarg
-        if sslmode_vals:
-            mode = sslmode_vals[0].lower()
-            if mode in ("require", "verify-ca", "verify-full"):
-                extra_connect_args["ssl"] = "require"
-        new_query = urlencode({k: v[0] for k, v in qs.items()})
-        url = urlunparse(parsed._replace(query=new_query))
+        pgbouncer_param = False
+        if "?" in url:
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            sslmode_vals = qs.pop("sslmode", None)
+            qs.pop("channel_binding", None)  # asyncpg does not accept libpq's channel_binding kwarg
+            pgbouncer_vals = qs.pop("pgbouncer", None)
+            if pgbouncer_vals and pgbouncer_vals[0].lower() in ("1", "true", "yes"):
+                pgbouncer_param = True
+            if sslmode_vals:
+                mode = sslmode_vals[0].lower()
+                if mode in ("require", "verify-ca", "verify-full"):
+                    extra_connect_args["ssl"] = "require"
+                elif mode == "disable":
+                    extra_connect_args["ssl"] = False
+            new_query = urlencode({k: v[0] for k, v in qs.items()})
+            url = urlunparse(parsed._replace(query=new_query))
+        host = (parsed.hostname or "").lower()
+        # Neon's -pooler (PgBouncer transaction pooling) breaks asyncpg's default prepared statement cache
+        if pgbouncer_param or "-pooler" in host or host.endswith(".neon.tech"):
+            extra_connect_args["statement_cache_size"] = 0
+        if settings.DATABASE_SSL is True and "ssl" not in extra_connect_args:
+            extra_connect_args["ssl"] = "require"
+        elif settings.DATABASE_SSL is False:
+            extra_connect_args["ssl"] = False
     return url, extra_connect_args
 
 
@@ -53,10 +132,13 @@ if is_sqlite:
     engine_kwargs["connect_args"] = {"check_same_thread": False}
 else:
     engine_kwargs["pool_pre_ping"] = True
-    engine_kwargs["pool_size"] = 5
-    engine_kwargs["max_overflow"] = 10
-    if pg_connect_args:
-        engine_kwargs["connect_args"] = pg_connect_args
+    engine_kwargs["pool_recycle"] = settings.DATABASE_POOL_RECYCLE
+    engine_kwargs["pool_size"] = settings.DATABASE_POOL_SIZE
+    engine_kwargs["max_overflow"] = settings.DATABASE_MAX_OVERFLOW
+    engine_kwargs["json_serializer"] = _pg_json_serializer
+    connect_args = dict(pg_connect_args or {})
+    connect_args.setdefault("statement_cache_size", 0)
+    engine_kwargs["connect_args"] = connect_args
 
 engine = create_async_engine(db_url, **engine_kwargs)
 
@@ -81,18 +163,36 @@ def safe_iso(val):
 
 
 async def get_db() -> AsyncSession:
-    """Dependency: yield a database session."""
+    """Dependency: yield a database session and roll back cleanly on errors."""
     async with AsyncSessionLocal() as session:
         try:
             yield session
+        except Exception:
+            await session.rollback()
+            raise
         finally:
             await session.close()
 
 
+async def seed_default_quota_policies(session: AsyncSession) -> None:
+    """Ensure default tier quota policies (free, pro, enterprise) exist idempotently."""
+    from backend.models.usage import QuotaPolicy
+    from backend.services.quota_service import DEFAULT_TIER_LIMITS
+
+    existing_tiers = set((await session.execute(select(QuotaPolicy.tier))).scalars().all())
+    added = False
+    for tier_name, limits in DEFAULT_TIER_LIMITS.items():
+        if tier_name not in existing_tiers:
+            session.add(QuotaPolicy(tier=tier_name, **limits))
+            added = True
+    if added:
+        await session.commit()
+
+
 async def init_db():
-    """Create all tables, migrate schema additions, and seed default workspace user on startup."""
+    """Create all tables, migrate schema additions, and seed default quota policies on startup."""
     async with engine.begin() as conn:
-        from backend.models import user, project, research, approval, audit, deployment, benchmark, usage  # noqa
+        import backend.models  # noqa: F401
         await conn.run_sync(Base.metadata.create_all)
 
         # Automatic lightweight schema migration for existing SQLite databases
@@ -180,3 +280,6 @@ async def init_db():
                 raise
 
         await conn.run_sync(_migrate_schema)
+
+    async with AsyncSessionLocal() as session:
+        await seed_default_quota_policies(session)
